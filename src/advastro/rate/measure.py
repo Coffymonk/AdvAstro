@@ -445,21 +445,27 @@ def _stars(m: Measurements, rgb: np.ndarray, lum: np.ndarray, binned: int):
     gy = np.clip((ys_f / h * 3).astype(int), 0, 2)
     fg = np.full((3, 3), np.nan)
     eg = np.full((3, 3), np.nan)
+    # Only clean, unsaturated stars that stand well above their *local* background noise
+    # (nebulosity included) and are not as big as the cutout: otherwise nebula knots and
+    # screened-back bright stars decide the size in whichever zone holds most of them.
+    clean = pick & (s["snr"] > 10) & (s["fwhm"] < r)
+    if clean.sum() < 40:
+        clean = pick
     for j in range(3):
         for i in range(3):
-            sel = pick & (gx == i) & (gy == j)
-            if sel.sum() >= 4:
+            sel = clean & (gx == i) & (gy == j)
+            if sel.sum() >= 8:
                 fg[j, i] = np.median(s["fwhm"][sel]) * binned
                 eg[j, i] = np.median(s["ellipticity"][sel])
     m.fwhm_grid, m.ellipticity_grid = fg, eg
     corners = [fg[0, 0], fg[0, 2], fg[2, 0], fg[2, 2]]
     if np.isfinite(fg[1, 1]) and np.isfinite(corners).sum() >= 3:
-        m.corner_ratio = float(np.nanmean(corners) / fg[1, 1])
+        m.corner_ratio = float(np.nanmedian(corners) / fg[1, 1])
         m.tilt_ratio = float(np.nanmax(corners) / np.nanmin(corners))
     # Radial or tangential elongation in the outer field (coma vs astigmatism).
     cx, cy = w / 2, h / 2
     rad = np.hypot(xs_f - cx, ys_f - cy) / math.hypot(cx, cy)
-    outer = pick & (rad > 0.65) & (s["ellipticity"] > 0.12)
+    outer = clean & (rad > 0.65) & (s["ellipticity"] > 0.12)
     if outer.sum() >= 8:
         phi = np.arctan2(ys_f[outer] - cy, xs_f[outer] - cx)
         m.radial_alignment = float(np.mean(np.cos(2 * (s["angle"][outer] - phi))))
@@ -519,7 +525,7 @@ def _stars(m: Measurements, rgb: np.ndarray, lum: np.ndarray, binned: int):
 def _measure_cutouts(lum, rgb, bsub, ys, xs, r, noise) -> dict:
     n = len(ys)
     out = {k: np.full(n, np.nan) for k in ("x", "y", "fwhm", "ellipticity", "angle", "peak",
-                                           "core", "ci", "gmag", "fringe", "lat_ca")}
+                                           "core", "ci", "gmag", "fringe", "lat_ca", "snr")}
     out["saturated"] = np.zeros(n, bool)
     out["ring"] = np.zeros(n, bool)
     out["white_core"] = np.zeros(n, bool)
@@ -536,9 +542,18 @@ def _measure_cutouts(lum, rgb, bsub, ys, xs, r, noise) -> dict:
     c = cut - local_bg[:, None, None]
     peak = c[:, r - 1:r + 2, r - 1:r + 2].max(axis=(1, 2))
     sat = (raw.max(axis=0) >= 0.985).reshape(n, -1).sum(axis=1) >= 2
-    half = c > 0.5 * peak[:, None, None]
-    # Only the connected core around the centre: restrict to a disc that grows with size.
-    area = (half & (dist[None] <= r - 1)).sum(axis=(1, 2)).astype(float)
+    # Local noise from the outer ring: in nebulosity it is far above the dark-sky noise.
+    ring_vals = cut[:, ring_out]
+    local_sd = 1.4826 * np.median(np.abs(ring_vals - local_bg[:, None]), axis=1)
+    half = (c > 0.5 * peak[:, None, None]) & (dist[None] <= r - 1)
+    # Only the connected core around the centre: nebula texture or a neighbour that also
+    # rises above half the peak somewhere else in the cutout must not count as star.
+    lab = ndi.label(half, structure=np.array([[[0, 0, 0], [0, 0, 0], [0, 0, 0]],
+                                              [[0, 1, 0], [1, 1, 1], [0, 1, 0]],
+                                              [[0, 0, 0], [0, 0, 0], [0, 0, 0]]]))[0]
+    centre_lab = lab[:, r - 1:r + 2, r - 1:r + 2].max(axis=(1, 2))
+    half &= (lab == centre_lab[:, None, None]) & (centre_lab[:, None, None] > 0)
+    area = half.sum(axis=(1, 2)).astype(float)
     fwhm = 2.0 * np.sqrt(area / math.pi)
     # Moments of the part above half maximum.
     wgt = np.where(half, c - 0.5 * peak[:, None, None], 0.0)
@@ -594,7 +609,8 @@ def _measure_cutouts(lum, rgb, bsub, ys, xs, r, noise) -> dict:
         lat = np.where(good, np.hypot(cen[0][0] - cen[1][0], cen[0][1] - cen[1][1]), np.nan)
     white_core = sat & ((raw >= 0.97).reshape(3, n, -1).all(axis=0).sum(axis=1) >= 1)
     out.update(x=xs + mx, y=ys + my, fwhm=fwhm, ellipticity=ell, angle=angle, peak=peak,
-               core=core, ci=ci, gmag=gmag, fringe=fringe, lat_ca=lat)
+               core=core, ci=ci, gmag=gmag, fringe=fringe, lat_ca=lat,
+               snr=peak / np.maximum(local_sd, noise))
     out["saturated"], out["ring"], out["white_core"] = sat, ring, white_core
     return out
 

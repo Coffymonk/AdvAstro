@@ -19,6 +19,9 @@ from advastro.rate.objects import PictureContext
 from advastro.rate.picture import Picture
 
 CATEGORIES = ("stars", "background", "colour", "detail", "tonality", "presentation", "depth")
+# A corner/centre size difference smaller than this (in pixels) is measurement noise for
+# undersampled stars, whatever the percentage says.
+MIN_SIZE_DIFF_PX = 0.6
 WEIGHTS = {"stars": 0.22, "background": 0.20, "colour": 0.15, "detail": 0.14,
            "tonality": 0.15, "presentation": 0.08, "depth": 0.06}
 PENALTY = {"critical": 45, "major": 18, "minor": 8, "info": 0, "good": 0}
@@ -265,7 +268,15 @@ def findings_for(m: Measurements, pic: Picture, skill: str = "intermediate",
                 "milkyway", "cluster", "globular"):
             add("star_dominance", "stars", "minor", "star_dominance", "stars",
                 star_area=f"{m.star_area_pct:.0f}")
-        if m.corner_ratio and m.corner_ratio > 1.2 and not trailed:
+        # Tiny stars are measured in whole pixels: one pixel of area moves a 2 px star by
+        # ~15 %, so a difference also has to be big in pixels before it counts.
+        centre_fw = m.fwhm_grid[1, 1] if m.fwhm_grid is not None else float("nan")
+        corner_px = centre_fw * (m.corner_ratio - 1) if m.corner_ratio else 0.0
+        tilt_px = centre_fw * (m.tilt_ratio - 1) if m.tilt_ratio else 0.0
+        if not np.isfinite(corner_px):
+            corner_px = tilt_px = 0.0
+        if m.corner_ratio and m.corner_ratio > 1.2 and corner_px >= MIN_SIZE_DIFF_PX \
+                and not trailed:
             shape, hint = "", tr("rate.w.hint.default")
             if m.radial_alignment is not None and m.radial_alignment > 0.3:
                 shape, hint = tr("rate.w.shape.radial"), tr("rate.w.hint.radial")
@@ -274,7 +285,8 @@ def findings_for(m: Measurements, pic: Picture, skill: str = "intermediate",
             add("corner_stars", "stars", "major" if m.corner_ratio > 1.4 else "minor",
                 "corner_stars", "stars", corner_pct=f"{(m.corner_ratio - 1) * 100:.0f}",
                 shape=shape, capture_hint=hint)
-        elif m.tilt_ratio and m.tilt_ratio > 1.3 and not trailed:
+        elif m.tilt_ratio and m.tilt_ratio > 1.3 and tilt_px >= MIN_SIZE_DIFF_PX \
+                and not trailed:
             add("tilt", "stars", "major" if m.tilt_ratio > 1.5 else "minor", "tilt", "stars",
                 tilt_pct=f"{(m.tilt_ratio - 1) * 100:.0f}")
         elif m.corner_ratio and not trailed and not _corner_elongation(m):
