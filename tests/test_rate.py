@@ -359,3 +359,34 @@ def test_target_workflow_and_mask_recipes(good):
             assert "{" not in text, text[:200]
     r = judge(pic, meas, {}, object_kind="galaxy", starless="yes")
     assert "stars_on" not in [s.id for s in target_workflow(r).stages]
+
+
+# ------------------------------------------------------------------- corner star sizes
+def _radial_blend(inner, outer):
+    h, w = SHAPE
+    yy, xx = np.mgrid[0:h, 0:w]
+    t = np.clip((np.hypot(xx - w / 2, yy - h / 2) / np.hypot(w / 2, h / 2) - 0.45) / 0.4, 0, 1)
+    return (inner * (1 - t) + outer * t).astype(np.float32)
+
+
+def test_soft_corners_are_flagged(tmp_path):
+    rgb = _radial_blend(finished(fwhm=2.6), finished(fwhm=4.6))
+    r = rate(save_tiff(tmp_path / "soft_corners.tif", rgb))
+    assert r.measurements.corner_ratio > 1.25
+    assert any(f.id == "corner_stars" for f in r.issues)
+
+
+def test_nebula_texture_in_the_corners_is_not_soft_stars(tmp_path):
+    """Knotty nebulosity filling the side zones must not be measured as big stars."""
+    from scipy import ndimage as ndi
+
+    rgb = finished(fwhm=2.2)
+    h, w = SHAPE
+    rng = np.random.default_rng(7)
+    tex = ndi.gaussian_filter(rng.normal(0, 1, SHAPE), 3.0)
+    tex = 0.25 * np.clip(tex / tex.std(), 0, None)
+    xx = np.mgrid[0:h, 0:w][1]
+    sides = np.clip(np.abs(xx - w / 2) / (w / 2) * 2 - 0.9, 0, 1)
+    r = rate(save_tiff(tmp_path / "knots.tif", np.clip(rgb + tex * sides, 0, 1)))
+    assert r.measurements.corner_ratio < 1.2   # 1.95 vs 2.26 px is one pixel of area
+    assert not any(f.id in ("corner_stars", "tilt") for f in r.issues)
